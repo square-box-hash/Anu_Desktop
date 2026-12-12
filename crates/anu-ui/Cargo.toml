@@ -1,0 +1,15 @@
+[package]
+name = "anu-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anu"
+path = "src/main.rs"
+
+[dependencies]
+anu-core = { path = "../anu-core" }
+iced.workspace = true
+tokio.workspace = true
+tracing.workspace = true

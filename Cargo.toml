@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/anu-core",
+    "crates/anu-ui",
+    "crates/anu-graph",
+]
+default-members = ["crates/anu-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+async-trait = "0.1.92"
+directories = "6.0.0"
+futures = "0.3.34"
+iced = { version = "0.14.0", default-features = false, features = [
+    "tiny-skia",
+    "wgpu",
+    "tokio",
+    "markdown",
+    "highlighter",
+    "advanced",
+    "x11",
+    "wayland",
+] }
+keyring = { version = "3.6.3", features = ["windows-native", "apple-native", "linux-native"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1.41"

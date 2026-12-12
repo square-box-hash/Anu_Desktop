@@ -1,0 +1,6 @@
+{
+  "name": "Anu Desktop",
+  "description": "Local-first native Rust AI workspace with BYOK routing, agent harness, MCP connectors, and AnuMemory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
