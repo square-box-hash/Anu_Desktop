@@ -1,7 +1,14 @@
-//! OpenAI-compatible streaming provider (OpenRouter, Groq, Ollama, OpenAI, custom URLs).
+//! OpenAI-compatible streaming provider (OpenAI, OpenRouter, Groq, Ollama, custom URLs).
+//!
+//! Sends `POST {base_url}/chat/completions` with `stream: true` and
+//! `stream_options: { "include_usage": true }`, parsing SSE `data:` chunks
+//! until `[DONE]` (or `finish_reason` followed by EOF).
 
 use super::sse::SseParser;
-use super::{ChatRequest, ModelInfo, Provider, ProviderError, Role, StreamEvent, Usage};
+use super::{
+    ChatRequest, ModelInfo, Provider, ProviderError, Role, StreamEvent, Usage, map_http_error,
+    map_reqwest_error, redact_secret, send_cancellable,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -20,10 +27,16 @@ struct OpenAiRequest<'a> {
     model: &'a str,
     messages: Vec<OpenAiMessage<'a>>,
     stream: bool,
+    stream_options: StreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Serialize)]
@@ -37,11 +50,21 @@ struct OpenAiChunk {
     #[serde(default)]
     choices: Vec<OpenAiChoice>,
     usage: Option<OpenAiUsage>,
+    error: Option<OpenAiStreamError>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiStreamError {
+    message: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    code: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct OpenAiChoice {
     delta: Option<OpenAiDelta>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +76,37 @@ struct OpenAiDelta {
 struct OpenAiUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+}
+
+fn map_stream_error(err: OpenAiStreamError, api_key: &str) -> ProviderError {
+    let message = redact_secret(
+        err.message.as_deref().unwrap_or("streaming error"),
+        api_key,
+    );
+    let kind = err.kind.as_deref().unwrap_or("");
+    let code_str = err.code.as_ref().map(|v| v.to_string()).unwrap_or_default();
+
+    if kind.contains("rate_limit") || code_str.contains("rate_limit") {
+        ProviderError::RateLimit {
+            retry_after: None,
+            message,
+        }
+    } else if kind.contains("auth") || code_str.contains("invalid_api_key") {
+        ProviderError::Auth {
+            status: None,
+            message,
+        }
+    } else if kind.contains("invalid_request") {
+        ProviderError::BadRequest {
+            status: None,
+            message,
+        }
+    } else {
+        ProviderError::Server {
+            status: None,
+            message,
+        }
+    }
 }
 
 #[async_trait]
@@ -78,7 +132,10 @@ impl Provider for OpenAiCompatProvider {
     ) -> Result<mpsc::Receiver<StreamEvent>, ProviderError> {
         let base = self.base_url.trim_end_matches('/');
         if base.is_empty() {
-            return Err(ProviderError::Config("Base URL is required".into()));
+            return Err(ProviderError::BadRequest {
+                status: None,
+                message: String::from("Base URL is required"),
+            });
         }
         let endpoint = if base.ends_with("/chat/completions") {
             base.to_string()
@@ -108,11 +165,14 @@ impl Provider for OpenAiCompatProvider {
         }
 
         let payload = OpenAiRequest {
-            model: &req.model,
+            model: &req.model_id,
             messages,
             stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
             temperature: req.temperature,
-            max_tokens: req.max_tokens,
+            max_tokens: req.max_output_tokens,
         };
 
         let mut builder = self.client.post(&endpoint).json(&payload);
@@ -120,48 +180,68 @@ impl Provider for OpenAiCompatProvider {
             builder = builder.bearer_auth(self.api_key.trim());
         }
 
-        let response = builder.send().await?;
+        let response = send_cancellable(builder, &mut cancel_rx, &self.api_key).await?;
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Http {
-                status: status.as_u16(),
-                body,
-            });
+            return Err(map_http_error(
+                status.as_u16(),
+                &headers,
+                &body,
+                &self.api_key,
+            ));
         }
 
         let (tx, rx) = mpsc::channel(64);
+        let api_key = self.api_key.clone();
         let mut byte_stream = response.bytes_stream();
 
         tokio::spawn(async move {
             let mut parser = SseParser::default();
+            let mut latest_usage: Option<Usage> = None;
+            let mut saw_finish = false;
+
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        // Stream consumer dropped receiver; abort HTTP request immediately.
+                        break;
+                    }
                     _ = cancel_rx.changed() => {
                         if *cancel_rx.borrow() {
-                            let _ = tx.send(StreamEvent::Done).await;
+                            let _ = tx.send(StreamEvent::Error(ProviderError::Cancelled)).await;
                             break;
                         }
                     }
                     maybe_chunk = byte_stream.next() => {
                         match maybe_chunk {
                             Some(Ok(bytes)) => {
-                                for raw in parser.push_bytes(&bytes) {
-                                    if raw.trim() == "[DONE]" {
-                                        let _ = tx.send(StreamEvent::Done).await;
+                                for sse_event in parser.push_bytes(&bytes) {
+                                    if sse_event.data.trim() == "[DONE]" {
+                                        let _ = tx.send(StreamEvent::Done { usage: latest_usage }).await;
                                         return;
                                     }
-                                    if let Ok(parsed) = serde_json::from_str::<OpenAiChunk>(&raw) {
+                                    if let Ok(parsed) = serde_json::from_str::<OpenAiChunk>(&sse_event.data) {
+                                        if let Some(err) = parsed.error {
+                                            let _ = tx.send(StreamEvent::Error(map_stream_error(err, &api_key))).await;
+                                            return;
+                                        }
                                         if let Some(usage) = parsed.usage {
-                                            let _ = tx.send(StreamEvent::Usage(Usage {
+                                            latest_usage = Some(Usage {
                                                 input_tokens: usage.prompt_tokens.unwrap_or(0),
                                                 output_tokens: usage.completion_tokens.unwrap_or(0),
-                                            })).await;
+                                            });
                                         }
                                         for choice in parsed.choices {
+                                            if choice.finish_reason.is_some() {
+                                                saw_finish = true;
+                                            }
                                             if let Some(delta) = choice.delta {
                                                 if let Some(content) = delta.content {
-                                                    if !content.is_empty() && tx.send(StreamEvent::Token(content)).await.is_err() {
+                                                    if !content.is_empty()
+                                                        && tx.send(StreamEvent::Token(content)).await.is_err()
+                                                    {
                                                         return;
                                                     }
                                                 }
@@ -171,22 +251,51 @@ impl Provider for OpenAiCompatProvider {
                                 }
                             }
                             Some(Err(err)) => {
-                                let _ = tx.send(StreamEvent::Error(err.to_string())).await;
+                                let _ = tx.send(StreamEvent::Error(map_reqwest_error(err, &api_key))).await;
                                 break;
                             }
                             None => {
-                                if let Some(raw) = parser.flush() {
-                                    if raw.trim() != "[DONE]" {
-                                        if let Ok(parsed) = serde_json::from_str::<OpenAiChunk>(&raw) {
-                                            for choice in parsed.choices {
-                                                if let Some(content) = choice.delta.and_then(|d| d.content) {
-                                                    let _ = tx.send(StreamEvent::Token(content)).await;
+                                if let Some(sse_event) = parser.flush() {
+                                    if sse_event.data.trim() == "[DONE]" {
+                                        let _ = tx.send(StreamEvent::Done { usage: latest_usage }).await;
+                                        return;
+                                    }
+                                    if let Ok(parsed) = serde_json::from_str::<OpenAiChunk>(&sse_event.data) {
+                                        if let Some(err) = parsed.error {
+                                            let _ = tx.send(StreamEvent::Error(map_stream_error(err, &api_key))).await;
+                                            return;
+                                        }
+                                        if let Some(usage) = parsed.usage {
+                                            latest_usage = Some(Usage {
+                                                input_tokens: usage.prompt_tokens.unwrap_or(0),
+                                                output_tokens: usage.completion_tokens.unwrap_or(0),
+                                            });
+                                        }
+                                        for choice in parsed.choices {
+                                            if choice.finish_reason.is_some() {
+                                                saw_finish = true;
+                                            }
+                                            if let Some(content) = choice.delta.and_then(|d| d.content) {
+                                                if !content.is_empty()
+                                                    && tx.send(StreamEvent::Token(content)).await.is_err()
+                                                {
+                                                    return;
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                let _ = tx.send(StreamEvent::Done).await;
+                                if saw_finish {
+                                    let _ = tx.send(StreamEvent::Done { usage: latest_usage }).await;
+                                } else {
+                                    let _ = tx
+                                        .send(StreamEvent::Error(ProviderError::Network {
+                                            message: String::from(
+                                                "stream disconnected before completion",
+                                            ),
+                                        }))
+                                        .await;
+                                }
                                 break;
                             }
                         }

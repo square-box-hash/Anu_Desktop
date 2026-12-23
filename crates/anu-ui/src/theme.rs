@@ -54,6 +54,10 @@ impl Slate {
     pub const ACCENT: Color = Color::from_rgb(0x7b as f32 / 255.0, 0x9c as f32 / 255.0, 0xf5 as f32 / 255.0);
     pub const SELECTION: Color = Color::from_rgba(0x7b as f32 / 255.0, 0x9c as f32 / 255.0, 0xf5 as f32 / 255.0, 0.28);
 
+    pub const MATH_BG: Color = Color::from_rgba(0x7b as f32 / 255.0, 0x9c as f32 / 255.0, 0xf5 as f32 / 255.0, 0.08);
+    pub const MATH_LINE: Color = Color::from_rgba(0x7b as f32 / 255.0, 0x9c as f32 / 255.0, 0xf5 as f32 / 255.0, 0.22);
+    pub const MATH_INK: Color = Color::from_rgb(0xc6 as f32 / 255.0, 0xd7 as f32 / 255.0, 0xff as f32 / 255.0);
+
     pub const WARN_BG: Color = Color::from_rgba(0xf5 as f32 / 255.0, 0x9e as f32 / 255.0, 0x0b as f32 / 255.0, 0.07);
     pub const WARN_LINE: Color = Color::from_rgba(0xf5 as f32 / 255.0, 0x9e as f32 / 255.0, 0x0b as f32 / 255.0, 0.25);
     pub const WARN_INK: Color = Color::from_rgb(0xfb as f32 / 255.0, 0xbf as f32 / 255.0, 0x24 as f32 / 255.0);
@@ -135,6 +139,20 @@ pub fn code_block_box(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn math_block_box(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Slate::MATH_BG)),
+        text_color: Some(Slate::MATH_INK),
+        border: Border {
+            color: Slate::MATH_LINE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub fn warn_panel(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Slate::WARN_BG)),
@@ -181,6 +199,7 @@ pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
 }
 
 pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let is_disabled = matches!(status, button::Status::Disabled);
     let bg = match status {
         button::Status::Hovered | button::Status::Pressed => Slate::HOVER,
         _ => Color::TRANSPARENT,
@@ -191,7 +210,7 @@ pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: Slate::INK,
+        text_color: if is_disabled { Slate::FAINT } else { Slate::INK },
         border: Border {
             color: border_color,
             width: 1.0,
@@ -277,6 +296,16 @@ pub fn selectable_reply_editor(_theme: &Theme, _status: text_editor::Status) -> 
     }
 }
 
+pub fn selectable_user_editor(_theme: &Theme, _status: text_editor::Status) -> text_editor::Style {
+    text_editor::Style {
+        background: Background::Color(Slate::SURFACE),
+        border: Border::default(),
+        placeholder: Slate::FAINT,
+        value: Slate::INK,
+        selection: Slate::SELECTION,
+    }
+}
+
 pub fn slate_scrollable(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let mut style = scrollable::default(theme, status);
     style.vertical_rail.background = Some(Background::Color(Color::TRANSPARENT));
@@ -287,3 +316,42 @@ pub fn slate_scrollable(theme: &Theme, status: scrollable::Status) -> scrollable
     style.horizontal_rail.scroller.border = Border::default();
     style
 }
+
+pub fn sidebar_bg(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Slate::SUNKEN)),
+        text_color: Some(Slate::INK),
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn conv_item_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if active {
+            Slate::SURFACE
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            Slate::HOVER
+        } else {
+            Color::TRANSPARENT
+        };
+        let border_color = if active {
+            Slate::LINE_STRONG
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active { Slate::INK } else { Slate::MUTED },
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+

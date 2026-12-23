@@ -12,5 +12,6 @@ path = "src/main.rs"
 [dependencies]
 anu-core = { path = "../anu-core" }
 iced.workspace = true
+pulldown-cmark = "0.12.2"
 tokio.workspace = true
 tracing.workspace = true
