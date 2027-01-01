@@ -26,6 +26,10 @@ use anu_core::store::history::apply_history_budget;
 use anu_core::store::{
     Conversation, MessageStatus, NewMessage, Store, StoredMessage, auto_title,
 };
+use anu_core::updater::{
+    UpdateCheckResult, UpdateInfo, check_for_update, cleanup_old_binary,
+    download_and_install_update, resolve_update_repo, spawn_relaunch,
+};
 use iced::futures;
 use iced::keyboard;
 use iced::widget::{
@@ -50,6 +54,7 @@ const COPIED_BADGE_DURATION: Duration = Duration::from_millis(1500);
 const CONFIG_DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub fn main() -> iced::Result {
+    cleanup_old_binary();
     iced::application(AnuApp::boot, AnuApp::update, AnuApp::view)
         .title("Anu")
         .theme(AnuApp::theme)
@@ -66,6 +71,7 @@ pub fn main() -> iced::Result {
 enum ConfigTab {
     Providers,
     Routing,
+    Updates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +259,14 @@ enum Message {
         rev: u64,
     },
     MarkdownAction(MarkdownAction),
+
+    UpdateRepoChanged(String),
+    ToggleCheckUpdatesOnStartup,
+    CheckForUpdates,
+    UpdateCheckFinished(Result<UpdateCheckResult, String>),
+    InstallUpdate,
+    UpdateInstallFinished(Result<String, String>),
+    RestartForUpdate,
 }
 
 struct AnuApp {
@@ -293,6 +307,14 @@ struct AnuApp {
     stream_via_fallback: bool,
     cancel_tx: Option<watch::Sender<bool>>,
     stream_handle: Option<task::Handle>,
+
+    update_repo_input: String,
+    update_checking: bool,
+    update_installing: bool,
+    update_available: Option<UpdateInfo>,
+    update_installed: bool,
+    update_status: Option<String>,
+    update_error: Option<String>,
 }
 
 impl AnuApp {
@@ -372,6 +394,14 @@ impl AnuApp {
             .is_some_and(|p| key_presences.contains_key(&p));
         let show_config = config.active_model_ref().is_none() || !active_has_key;
 
+        let update_repo_input = config.update_repo.clone().unwrap_or_default();
+        let startup_repo = if config.check_updates_on_startup {
+            resolve_update_repo(config.update_repo.as_deref())
+        } else {
+            None
+        };
+        let update_checking = startup_repo.is_some();
+
         let state = Self {
             config,
             config_save_rev: 0,
@@ -404,8 +434,26 @@ impl AnuApp {
             stream_via_fallback: false,
             cancel_tx: None,
             stream_handle: None,
+            update_repo_input,
+            update_checking,
+            update_installing: false,
+            update_available: None,
+            update_installed: false,
+            update_status: None,
+            update_error: None,
         };
-        (state, Task::none())
+        let boot_task = match startup_repo {
+            Some(repo) => Task::perform(
+                async move {
+                    check_for_update(env!("CARGO_PKG_VERSION"), Some(&repo))
+                        .await
+                        .map_err(|err| err.to_string())
+                },
+                Message::UpdateCheckFinished,
+            ),
+            None => Task::none(),
+        };
+        (state, boot_task)
     }
 
     fn persist_config_now(&self) {
@@ -1168,6 +1216,106 @@ impl AnuApp {
                 }
                 MarkdownAction::CopyCode(code) => clipboard::write(code),
             },
+
+            Message::UpdateRepoChanged(val) => {
+                self.update_repo_input = val.clone();
+                let trimmed = val.trim();
+                self.config.update_repo = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                };
+                self.update_error = None;
+                self.schedule_config_save()
+            }
+            Message::ToggleCheckUpdatesOnStartup => {
+                self.config.check_updates_on_startup = !self.config.check_updates_on_startup;
+                self.schedule_config_save()
+            }
+            Message::CheckForUpdates => {
+                if self.update_checking || self.update_installing {
+                    return Task::none();
+                }
+                let repo = resolve_update_repo(self.config.update_repo.as_deref());
+                self.update_checking = true;
+                self.update_error = None;
+                self.update_status = Some(String::from("Checking GitHub Releases..."));
+                Task::perform(
+                    async move {
+                        check_for_update(env!("CARGO_PKG_VERSION"), repo.as_deref())
+                            .await
+                            .map_err(|err| err.to_string())
+                    },
+                    Message::UpdateCheckFinished,
+                )
+            }
+            Message::UpdateCheckFinished(res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(UpdateCheckResult::UpToDate { current }) => {
+                        self.update_available = None;
+                        self.update_error = None;
+                        self.update_status = Some(format!("Up to date (v{current})"));
+                    }
+                    Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                        self.update_error = None;
+                        self.update_installed = false;
+                        self.update_status = Some(format!("Update available: {}", info.tag_name));
+                        self.update_available = Some(info);
+                    }
+                    Err(err) => {
+                        self.update_status = None;
+                        self.update_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::InstallUpdate => {
+                if self.update_installing || self.update_checking {
+                    return Task::none();
+                }
+                let Some(info) = self.update_available.clone() else {
+                    return Task::none();
+                };
+                self.update_installing = true;
+                self.update_error = None;
+                self.update_status = Some(format!(
+                    "Downloading {} & verifying SHA-256...",
+                    info.asset_name
+                ));
+                let tag = info.tag_name.clone();
+                Task::perform(
+                    async move {
+                        download_and_install_update(&info)
+                            .await
+                            .map(|path| format!("Installed {tag} to {}. Restart to finish.", path.display()))
+                            .map_err(|err| err.to_string())
+                    },
+                    Message::UpdateInstallFinished,
+                )
+            }
+            Message::UpdateInstallFinished(res) => {
+                self.update_installing = false;
+                match res {
+                    Ok(msg) => {
+                        self.update_installed = true;
+                        self.update_error = None;
+                        self.update_status = Some(msg);
+                    }
+                    Err(err) => {
+                        self.update_status = None;
+                        self.update_error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::RestartForUpdate => match spawn_relaunch() {
+                Ok(()) => iced::exit(),
+                Err(err) => {
+                    self.update_error = Some(err.to_string());
+                    Task::none()
+                }
+            },
         }
     }
 
@@ -1282,6 +1430,29 @@ impl AnuApp {
                     .font(FONT_MONO)
                     .size(11)
                     .color(Slate::MUTED),
+                if let Some(ref info) = self.update_available {
+                    Element::from(
+                        button(
+                            text(if self.update_installed {
+                                String::from("RESTART UPDATE")
+                            } else {
+                                format!("UPDATE {}", info.tag_name.to_uppercase())
+                            })
+                            .font(FONT_MONO_BOLD)
+                            .size(10)
+                            .color(Slate::ACCENT),
+                        )
+                        .padding([6, 10])
+                        .style(secondary_button)
+                        .on_press(if self.update_installed {
+                            Message::RestartForUpdate
+                        } else {
+                            Message::SelectConfigTab(ConfigTab::Updates)
+                        }),
+                    )
+                } else {
+                    Element::from(space::horizontal().width(0))
+                },
                 button(
                     text(if self.show_config {
                         "HIDE CONFIG"
@@ -1775,12 +1946,29 @@ impl AnuApp {
                     secondary_button
                 })
                 .on_press(Message::SelectConfigTab(ConfigTab::Routing)),
+            button(
+                text(if self.update_available.is_some() {
+                    "UPDATES *"
+                } else {
+                    "UPDATES"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10),
+            )
+            .padding([5, 12])
+            .style(if self.config_tab == ConfigTab::Updates {
+                active_tab_button
+            } else {
+                secondary_button
+            })
+            .on_press(Message::SelectConfigTab(ConfigTab::Updates)),
         ]
         .spacing(6);
 
         let inner = match self.config_tab {
             ConfigTab::Providers => self.view_providers_tab(),
             ConfigTab::Routing => self.view_routing_tab(),
+            ConfigTab::Updates => self.view_updates_tab(),
         };
 
         container(
@@ -2185,6 +2373,181 @@ impl AnuApp {
         )
         .max_height(240)
         .into()
+    }
+
+    fn view_updates_tab(&self) -> Element<'_, Message> {
+        let effective_repo = resolve_update_repo(self.config.update_repo.as_deref());
+        let repo_placeholder = anu_core::updater::default_update_repo()
+            .unwrap_or("owner/repo (e.g. yourname/anu)");
+
+        let version_row = row![
+            text(format!("CURRENT VERSION: v{}", env!("CARGO_PKG_VERSION")))
+                .font(FONT_MONO_BOLD)
+                .size(10)
+                .color(Slate::INK),
+            text(format!(
+                "PLATFORM: {}",
+                anu_core::updater::platform_asset_name()
+            ))
+            .font(FONT_MONO)
+            .size(10)
+            .color(Slate::MUTED),
+            space::horizontal(),
+            button(
+                text(if self.config.check_updates_on_startup {
+                    "CHECK ON STARTUP: ON"
+                } else {
+                    "CHECK ON STARTUP: OFF"
+                })
+                .font(FONT_MONO_BOLD)
+                .size(10),
+            )
+            .padding([5, 10])
+            .style(if self.config.check_updates_on_startup {
+                active_tab_button
+            } else {
+                secondary_button
+            })
+            .on_press(Message::ToggleCheckUpdatesOnStartup),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        let check_btn = button(
+            text(if self.update_checking {
+                "CHECKING..."
+            } else {
+                "CHECK FOR UPDATES"
+            })
+            .font(FONT_MONO_BOLD)
+            .size(10),
+        )
+        .padding([7, 14])
+        .style(primary_button);
+        let check_btn = if self.update_checking || self.update_installing {
+            check_btn
+        } else {
+            check_btn.on_press(Message::CheckForUpdates)
+        };
+
+        let repo_row = row![
+            text("GITHUB REPO")
+                .font(FONT_MONO)
+                .size(10)
+                .color(Slate::MUTED),
+            text_input(repo_placeholder, &self.update_repo_input)
+                .font(FONT_MONO)
+                .size(12)
+                .padding([6, 10])
+                .style(slate_input)
+                .on_input(Message::UpdateRepoChanged)
+                .width(Length::Fill),
+            check_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut col = column![version_row, repo_row].spacing(10);
+
+        if effective_repo.is_none() {
+            col = col.push(
+                text("Set your GitHub repository slug (owner/repo) to check Releases for SHA-256 verified upgrades.")
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(Slate::FAINT),
+            );
+        }
+
+        if let Some(ref err) = self.update_error {
+            col = col.push(
+                container(
+                    text(err)
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(Slate::WARN_INK),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(warn_panel),
+            );
+        } else if let Some(ref status) = self.update_status {
+            col = col.push(
+                text(status)
+                    .font(FONT_MONO)
+                    .size(10)
+                    .color(Slate::ACCENT),
+            );
+        }
+
+        if let Some(ref info) = self.update_available {
+            let size_label = if info.asset_size >= 1024 * 1024 {
+                format!("{:.1} MB", info.asset_size as f64 / (1024.0 * 1024.0))
+            } else if info.asset_size > 0 {
+                format!("{} KB", (info.asset_size + 1023) / 1024)
+            } else {
+                String::from("size unknown")
+            };
+
+            let action_btn = if self.update_installed {
+                button(text("RESTART NOW").font(FONT_MONO_BOLD).size(10))
+                    .padding([7, 14])
+                    .style(primary_button)
+                    .on_press(Message::RestartForUpdate)
+            } else {
+                let btn = button(
+                    text(if self.update_installing {
+                        "INSTALLING..."
+                    } else {
+                        "DOWNLOAD & INSTALL"
+                    })
+                    .font(FONT_MONO_BOLD)
+                    .size(10),
+                )
+                .padding([7, 14])
+                .style(primary_button);
+                if self.update_installing || self.update_checking {
+                    btn
+                } else {
+                    btn.on_press(Message::InstallUpdate)
+                }
+            };
+
+            let mut info_col = column![
+                row![
+                    text(format!("{} READY", info.tag_name.to_uppercase()))
+                        .font(FONT_MONO_BOLD)
+                        .size(11)
+                        .color(Slate::INK),
+                    text(format!("{} · {size_label} · SHA-256 REQUIRED", info.asset_name))
+                        .font(FONT_MONO)
+                        .size(10)
+                        .color(Slate::MUTED),
+                    space::horizontal(),
+                    action_btn,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6);
+
+            if !info.notes.is_empty() {
+                info_col = info_col.push(
+                    text(&info.notes)
+                        .font(FONT_BODY)
+                        .size(12)
+                        .color(Slate::MUTED),
+                );
+            }
+
+            col = col.push(
+                container(info_col)
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(user_bubble),
+            );
+        }
+
+        col.into()
     }
 }
 

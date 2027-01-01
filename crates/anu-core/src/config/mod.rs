@@ -66,6 +66,10 @@ pub struct AppConfig {
     pub providers: BTreeMap<ApiFormat, ProviderConfig>,
     #[serde(default)]
     pub routing: RoutingConfig,
+    #[serde(default)]
+    pub update_repo: Option<String>,
+    #[serde(default)]
+    pub check_updates_on_startup: bool,
 }
 
 impl Default for AppConfig {
@@ -79,6 +83,8 @@ impl Default for AppConfig {
             history_char_limit: DEFAULT_HISTORY_CHAR_BUDGET,
             providers: BTreeMap::new(),
             routing: RoutingConfig::default(),
+            update_repo: None,
+            check_updates_on_startup: false,
         }
     }
 }
@@ -367,6 +373,8 @@ mod tests {
                     model_id: String::from("gemini-2.5-flash"),
                 }],
             },
+            update_repo: Some(String::from("octocat/anu")),
+            check_updates_on_startup: true,
         };
         cfg.providers.insert(
             ApiFormat::Gemini,

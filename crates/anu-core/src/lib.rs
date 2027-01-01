@@ -13,6 +13,7 @@ pub mod router;
 pub mod search;
 pub mod skills;
 pub mod store;
+pub mod updater;
 
 /// Extracts the exact raw Markdown source for clipboard copy without mangling
 /// formatting, math delimiters, or code fences.
